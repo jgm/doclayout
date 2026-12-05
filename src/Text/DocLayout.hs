@@ -318,7 +318,8 @@ flatten d = go d []
 type DocState a = State (RenderState a) ()
 
 data RenderState a = RenderState{
-         output          :: [Attr a]        -- ^ In reverse order
+         output          :: ![Attr a]       -- ^ In reverse order
+       , outputPending   :: !Int       -- ^ Pieces added since the last merge
        , prefix          :: Text
        , prefixA         :: a          -- cached: fromString (T.unpack prefix)
        , prefixTrimmedA  :: a          -- cached: fromString (T.unpack (T.dropWhileEnd isSpace prefix))
@@ -351,27 +352,47 @@ newline = do
   let nl = Attr Nothing baseFont "\n"
   put $! if column st' == 0 && usePrefix st' && not (T.null (prefix st'))
     then let pref = prefixTrimmedA st'
-         in st'{ output = nl : Attr Nothing baseFont pref : output st'
-               , column = 0
+         in (pushOutput [nl, Attr Nothing baseFont pref] st')
+               { column = 0
                , newlines = newlines st' + 1 }
-    else st'{ output = nl : output st'
-            , column = 0
+    else (pushOutput [nl] st')
+            { column = 0
             , newlines = newlines st' + 1 }
 
 outp :: HasChars a => Int -> a -> DocState a
 outp off s = do           -- offset >= 0 (0 might be combining char)
   st' <- get
   let pref = if usePrefix st' then prefixA st' else mempty
-      font = peekFont st'
+      !font = peekFont st'
+      !target = linkTarget st'
   put $! if column st' == 0 && not (isNull pref && font == baseFont)
-    then st'{ output = Attr (linkTarget st') font s
-                      : Attr Nothing baseFont pref
-                      : output st'
-            , column = prefixLen st' + off
+    then (pushOutput [Attr target font s, Attr Nothing baseFont pref] st')
+            { column = prefixLen st' + off
             , newlines = 0 }
-    else st'{ output = Attr (linkTarget st') font s : output st'
-            , column = column st' + off
+    else (pushOutput [Attr target font s] st')
+            { column = column st' + off
             , newlines = 0 }
+
+-- | Add pieces, given in reverse order, to the output.  Every so often,
+-- adjacent recent pieces with the same attributes are merged, so that
+-- memory use doesn't grow with the number of pieces.
+pushOutput :: HasChars a => [Attr a] -> RenderState a -> RenderState a
+pushOutput new st
+  | pending < 512 = st{ output = new ++ output st, outputPending = pending }
+  | otherwise =
+      let (recent, older) = splitAt pending (new ++ output st)
+          merged = mergeAttrs recent
+      in length merged `seq` st{ output = merged ++ older, outputPending = 0 }
+ where
+  pending = outputPending st + length new
+
+-- | Merge adjacent pieces (in reverse order) with the same attributes.
+mergeAttrs :: HasChars a => [Attr a] -> [Attr a]
+mergeAttrs [] = []
+mergeAttrs (Attr l f x : rest) = go [x] rest
+ where
+  go acc (Attr l' f' y : ys) | l' == l && f' == f = go (y : acc) ys
+  go acc ys = let !merged = mconcat acc in Attr l f merged : mergeAttrs ys
 
 -- | Synonym for 'renderPlain'.
 render :: HasChars a => Maybe Int -> Doc a -> a
@@ -389,8 +410,7 @@ renderANSI n d = B.toLazyText $ go $ prerender n d where
 -- a line length of @n@ to reflow text on breakable spaces.
 -- @renderPlain Nothing@ will not reflow text.
 renderPlain :: HasChars a => Maybe Int -> Doc a -> a
-renderPlain n d = go $ prerender n d where
-  go (Attributed s) = mconcat $ map attrStrip $ toList s
+renderPlain n d = mconcat $ map attrStrip $ renderOutput n d
 
 attrStrip :: HasChars a => Attr a -> a
 attrStrip (Attr _ _ y) | isNull y = ""
@@ -405,10 +425,15 @@ attrRender (l, f, acc) (Attr m g y)
     newFont = if f == g then mempty else renderFont g
 
 prerender :: HasChars a => Maybe Int -> Doc a -> Attributed a
-prerender linelen doc = fromList . reverse . output $
+prerender linelen doc = fromList $ renderOutput linelen doc
+
+-- | The rendered pieces, in order.
+renderOutput :: HasChars a => Maybe Int -> Doc a -> [Attr a]
+renderOutput linelen doc = reverse . output $
   execState (renderDoc doc) startingState
    where startingState = RenderState{
                             output = mempty
+                          , outputPending = 0
                           , prefix = mempty
                           , prefixA = mempty
                           , prefixTrimmedA = mempty
@@ -478,11 +503,11 @@ renderList (FCookedText off s : xs) = do
   let pref = if usePrefix st' then prefixA st' else mempty
       elems (Attributed x) = reverse $ toList x
   put $! if column st' == 0 && not (isNull pref)
-    then st'{ output = elems s ++ (Attr Nothing baseFont pref : output st')
-            , column = prefixLen st' + off
+    then (pushOutput (elems s ++ [Attr Nothing baseFont pref]) st')
+            { column = prefixLen st' + off
             , newlines = 0 }
-    else st'{ output = elems s ++ output st'
-            , column = column st' + off
+    else (pushOutput (elems s) st')
+            { column = column st' + off
             , newlines = 0 }
   renderList xs
 
