@@ -396,6 +396,7 @@ mergeAttrs (Attr l f x : rest) = go [x] rest
 
 -- | Synonym for 'renderPlain'.
 render :: HasChars a => Maybe Int -> Doc a -> a
+{-# SPECIALIZE render :: Maybe Int -> Doc Text -> Text #-}
 render = renderPlain
 
 -- | Render a 'Doc' with ANSI escapes.  @renderANSI (Just n)@ will use
@@ -410,6 +411,7 @@ renderANSI n d = B.toLazyText $ go $ prerender n d where
 -- a line length of @n@ to reflow text on breakable spaces.
 -- @renderPlain Nothing@ will not reflow text.
 renderPlain :: HasChars a => Maybe Int -> Doc a -> a
+{-# SPECIALIZE renderPlain :: Maybe Int -> Doc Text -> Text #-}
 renderPlain n d = mconcat $ map attrStrip $ renderOutput n d
 
 attrStrip :: HasChars a => Attr a -> a
@@ -425,10 +427,12 @@ attrRender (l, f, acc) (Attr m g y)
     newFont = if f == g then mempty else renderFont g
 
 prerender :: HasChars a => Maybe Int -> Doc a -> Attributed a
+{-# SPECIALIZE prerender :: Maybe Int -> Doc Text -> Attributed Text #-}
 prerender linelen doc = fromList $ renderOutput linelen doc
 
 -- | The rendered pieces, in order.
 renderOutput :: HasChars a => Maybe Int -> Doc a -> [Attr a]
+{-# SPECIALIZE renderOutput :: Maybe Int -> Doc Text -> [Attr Text] #-}
 renderOutput linelen doc = reverse . output $
   execState (renderDoc doc) startingState
    where startingState = RenderState{
@@ -706,16 +710,33 @@ literal x =
         splitLines x
 {-# NOINLINE literal #-}
 
+-- | 'literal' for 'Text', with a shortcut for text without newlines.
+literalText :: Text -> Doc Text
+literalText t
+  | T.null t = Empty
+  | T.any (== '\n') t =
+      mconcat $ intersperse NewLine $
+        map (\s -> if T.null s
+                      then Empty
+                      else let !len = realLength s in Text len s) $
+          T.splitOn "\n" t
+  | otherwise = let !len = realLength t in Text len t
+{-# NOINLINE literalText #-}
+
+{-# RULES "literal/Text" literal = literalText #-}
+
 cook :: HasChars a => Attributed a -> Maybe (FlatDoc a)
 cook x | isNull x = Nothing
        | otherwise = let !len = realLength x in Just (FCookedText len x)
 
 -- | A literal string.  (Like 'literal', but restricted to String.)
 text :: HasChars a => String -> Doc a
+{-# SPECIALIZE text :: String -> Doc Text #-}
 text = literal . fromString
 
 -- | A character.
 char :: HasChars a => Char -> Doc a
+{-# SPECIALIZE char :: Char -> Doc Text #-}
 char c = text $ fromString [c]
 
 -- | A breaking (reflowable) space.
@@ -785,10 +806,12 @@ afterBreak = AfterBreak
 
 -- | Returns the width of a 'Doc'.
 offset :: (IsString a, HasChars a) => Doc a -> Int
+{-# SPECIALIZE offset :: Doc Text -> Int #-}
 offset = uncurry max . getOffset (const False) 0 (0, 0)
 
 -- | Returns the minimal width of a 'Doc' when reflowed at breakable spaces.
 minOffset :: HasChars a => Doc a -> Int
+{-# SPECIALIZE minOffset :: Doc Text -> Int #-}
 minOffset = uncurry max . getOffset (> 0) 0 (0,0)
 
 -- l = longest, c = current; pfx = width of the current line prefix,
@@ -858,6 +881,7 @@ cblock w = block (\s -> replicateChar ((w - realLength s) `div` 2) ' ' <> s) w
 
 -- | Returns the height of a block or other 'Doc'.
 height :: HasChars a => Doc a -> Int
+{-# SPECIALIZE height :: Doc Text -> Int #-}
 height = length . splitLines . render Nothing
 
 block :: HasChars a => (Attributed a -> Attributed a) -> Int -> Doc a -> Doc a
@@ -1005,11 +1029,13 @@ charWidth = extractLength . updateMatchStateNarrow (MatchState False 0 ' ' 0)
 -- | Get real length of string, taking into account combining and double-wide
 -- characters. Ambiguous characters are treated as width 1.
 realLength :: HasChars a => a -> Int
+{-# SPECIALIZE realLength :: Text -> Int #-}
 realLength = realLengthNarrowContext
 
 -- | Get the real length of a string, taking into account combining and
 -- double-wide characters. Ambiguous characters are treated as width 1.
 realLengthNarrowContext :: HasChars a => a -> Int
+{-# SPECIALIZE realLengthNarrowContext :: Text -> Int #-}
 realLengthNarrowContext = realLengthWith updateMatchStateNarrow
 
 -- | Get the real length of a string, taking into account combining and
@@ -1030,6 +1056,7 @@ realLengthWideContextNoShortcut = realLengthWith updateMatchStateNoShortcutWide
 -- | Get real length of string, taking into account combining and double-wide
 -- characters, using the given accumulator. This is exposed for testing.
 realLengthWith :: HasChars a => (MatchState -> Char -> MatchState) -> a -> Int
+{-# SPECIALIZE realLengthWith :: (MatchState -> Char -> MatchState) -> Text -> Int #-}
 realLengthWith f = extractLength . foldlChar f (MatchState True 0 ' ' 0)
 
 -- | Update a 'MatchState' by processing a character.
