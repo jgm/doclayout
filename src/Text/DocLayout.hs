@@ -323,26 +323,66 @@ data RenderState a = RenderState{
        , runLength       :: !Int       -- ^ Number of pieces in the current run
        , runLink         :: !Link      -- ^ Link of the current run
        , runFont         :: !Font      -- ^ Font of the current run
-       , prefix          :: Text
-       , prefixA         :: a          -- cached: fromString (T.unpack prefix)
-       , prefixTrimmedA  :: a          -- cached: fromString (T.unpack (T.dropWhileEnd isSpace prefix))
-       , prefixLen       :: !Int       -- cached: realLength prefix
-       , usePrefix       :: Bool
-       , lineLength      :: Maybe Int  -- ^ 'Nothing' means no wrapping
        , column          :: !Int
        , newlines        :: !Int       -- ^ Number of preceding newlines
-       , fontStack       :: [Font]
-       , linkTarget      :: Maybe Text -- ^ Current link target
+       , context         :: !(Context a)
        }
 
-setPrefix :: HasChars a => Text -> RenderState a -> RenderState a
-setPrefix p st =
-  let pa = fromString $ T.unpack p
-  in st{ prefix = p
-       , prefixA = pa
-       , prefixTrimmedA = fromString $ T.unpack $ T.dropWhileEnd isSpace p
-       , prefixLen = realLength pa
+-- | The parts of the render state that change rarely, kept apart so
+-- that the state updated for each piece of output stays small.
+data Context a = Context{
+         cPrefix         :: Text
+       , cPrefixA        :: a          -- cached: fromString (T.unpack prefix)
+       , cPrefixTrimmedA :: a          -- cached: fromString (T.unpack (T.dropWhileEnd isSpace prefix))
+       , cPrefixLen      :: !Int       -- cached: realLength prefix
+       , cUsePrefix      :: Bool
+       , cLineLength     :: Maybe Int  -- ^ 'Nothing' means no wrapping
+       , cFontStack      :: [Font]
+       , cLinkTarget     :: Maybe Text -- ^ Current link target
        }
+
+prefix :: RenderState a -> Text
+prefix = cPrefix . context
+
+prefixA :: RenderState a -> a
+prefixA = cPrefixA . context
+
+prefixTrimmedA :: RenderState a -> a
+prefixTrimmedA = cPrefixTrimmedA . context
+
+prefixLen :: RenderState a -> Int
+prefixLen = cPrefixLen . context
+
+usePrefix :: RenderState a -> Bool
+usePrefix = cUsePrefix . context
+
+lineLength :: RenderState a -> Maybe Int
+lineLength = cLineLength . context
+
+fontStack :: RenderState a -> [Font]
+fontStack = cFontStack . context
+
+linkTarget :: RenderState a -> Maybe Text
+linkTarget = cLinkTarget . context
+
+modifyContext :: (Context a -> Context a) -> RenderState a -> RenderState a
+modifyContext f st = st{ context = f (context st) }
+
+setPrefix :: HasChars a => Text -> RenderState a -> RenderState a
+setPrefix p = modifyContext $ \c ->
+  let pa = fromString $ T.unpack p
+  in c{ cPrefix = p
+      , cPrefixA = pa
+      , cPrefixTrimmedA = fromString $ T.unpack $ T.dropWhileEnd isSpace p
+      , cPrefixLen = realLength pa
+      }
+
+restorePrefix :: RenderState a -> RenderState a -> RenderState a
+restorePrefix old = modifyContext $ \c ->
+  c{ cPrefix = prefix old
+   , cPrefixA = prefixA old
+   , cPrefixTrimmedA = prefixTrimmedA old
+   , cPrefixLen = prefixLen old }
 
 peekFont :: RenderState a -> Font
 peekFont st = case fontStack st of
@@ -387,6 +427,7 @@ pushOutput new st = foldr push1 st new
 -- are collected in a run, and each run of up to 512 pieces is joined into
 -- one, so that memory use doesn't grow with the number of pieces.
 push1 :: HasChars a => Attr a -> RenderState a -> RenderState a
+{-# INLINE push1 #-}
 push1 (Attr l f x) st
   | runLength st > 0 && runLength st < 512 &&
     l == runLink st && f == runFont st =
@@ -451,16 +492,17 @@ renderOutput linelen doc = reverse . output . flushRun $
                           , runLength = 0
                           , runLink = Nothing
                           , runFont = baseFont
-                          , prefix = mempty
-                          , prefixA = mempty
-                          , prefixTrimmedA = mempty
-                          , prefixLen = 0
-                          , usePrefix = True
-                          , lineLength = linelen
                           , column = 0
                           , newlines = 2
-                          , fontStack = []
-                          , linkTarget = Nothing }
+                          , context = Context{
+                                cPrefix = mempty
+                              , cPrefixA = mempty
+                              , cPrefixTrimmedA = mempty
+                              , cPrefixLen = 0
+                              , cUsePrefix = True
+                              , cLineLength = linelen
+                              , cFontStack = []
+                              , cLinkTarget = Nothing } }
 
 renderDoc :: HasChars a => Doc a -> DocState a
 renderDoc = renderList . normalize . flatten
@@ -535,11 +577,11 @@ renderList (FStyleOpen style : xs) = do
   st <- get
   let prevFont = peekFont st
   let nextFont = prevFont ~> style
-  modify $ \s -> s{fontStack = nextFont : fontStack s}
+  modify $ modifyContext $ \c -> c{cFontStack = nextFont : cFontStack c}
   renderList xs
 
 renderList (FStyleClose : xs) = do
-  modify $ \s -> s{fontStack = drop 1 $ fontStack s}
+  modify $ modifyContext $ \c -> c{cFontStack = drop 1 $ cFontStack c}
   renderList xs
 
 -- Nested links are nonsensical, we only handle the outermost and
@@ -548,7 +590,7 @@ renderList (FLinkOpen target : xs) = do
   st <- get
   case linkTarget st of
     Nothing -> do
-      modify $ \s -> s{linkTarget = Just target}
+      modify $ modifyContext $ \c -> c{cLinkTarget = Just target}
       renderList xs
     _ -> do
       let (next, rest) = break isLinkClose xs
@@ -558,29 +600,22 @@ renderList (FLinkOpen target : xs) = do
     isLinkClose _ = False
 
 renderList (FLinkClose : xs) = do
-  modify $ \s -> s{linkTarget = Nothing}
+  modify $ modifyContext $ \c -> c{cLinkTarget = Nothing}
   renderList xs
 
 renderList (FPrefixed pref d : xs) = do
   st <- get
-  let oldPref = prefix st
-      oldPrefixA = prefixA st
-      oldPrefixTrimmedA = prefixTrimmedA st
-      oldPrefixLen = prefixLen st
   put $! setPrefix (prefix st <> pref) st
   renderList $ normalize $ N.toList d
-  modify $ \s -> s{ prefix = oldPref
-                  , prefixA = oldPrefixA
-                  , prefixTrimmedA = oldPrefixTrimmedA
-                  , prefixLen = oldPrefixLen }
+  modify $ restorePrefix st
   renderList xs
 
 renderList (FFlush d : xs) = do
   st <- get
   let oldUsePrefix = usePrefix st
-  put st{ usePrefix = False }
+  put $ modifyContext (\c -> c{ cUsePrefix = False }) st
   renderList $ normalize $ N.toList d
-  modify $ \s -> s{ usePrefix = oldUsePrefix }
+  modify $ modifyContext $ \c -> c{ cUsePrefix = oldUsePrefix }
   renderList xs
 
 renderList (FBeforeNonBlank d : xs) = do
@@ -642,22 +677,15 @@ renderList (b : xs) = do
       toBlockSpec _            = (0, [])
   let (_, lns') = foldl' (mergeBlocks maxheight) (toBlockSpec b)
                              (map toBlockSpec bs)
-  let oldPref = prefix st
-      oldPrefixA = prefixA st
-      oldPrefixTrimmedA = prefixTrimmedA st
-      oldPrefixLen = prefixLen st
-  case column st - oldPrefixLen of
-        n | n > 0 -> modify $ \s ->
-              s{ prefix = oldPref <> T.replicate n " "
-               , prefixA = prefixA s <> replicateChar n ' '
-               , prefixLen = prefixLen s + n
+  case column st - prefixLen st of
+        n | n > 0 -> modify $ modifyContext $ \c ->
+              c{ cPrefix = prefix st <> T.replicate n " "
+               , cPrefixA = cPrefixA c <> replicateChar n ' '
+               , cPrefixLen = cPrefixLen c + n
                }  -- prefixTrimmedA unchanged: trailing spaces are trimmed
         _ -> return ()
   renderList $ intersperse FCarriageReturn (mapMaybe (cook . snd) lns')
-  modify $ \s -> s{ prefix = oldPref
-                  , prefixA = oldPrefixA
-                  , prefixTrimmedA = oldPrefixTrimmedA
-                  , prefixLen = oldPrefixLen }
+  modify $ restorePrefix st
   renderList rest
 
 -- | Total width of the items before the next breakable item.
