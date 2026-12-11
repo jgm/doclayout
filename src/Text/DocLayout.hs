@@ -105,7 +105,7 @@ module Text.DocLayout (
 
 where
 import Prelude
-import Data.Maybe (isJust, mapMaybe)
+import Data.Maybe (isJust, isNothing, mapMaybe)
 import Safe (lastMay, initSafe)
 import Control.Monad
 import Control.Monad.State.Strict
@@ -552,12 +552,95 @@ mergeBlocks h (w1,lns1) (w2,lns2) =
 
 renderList :: HasChars a => [FlatDoc a] -> DocState a
 renderList [] = return ()
+renderList xs@(x : _)
+  | isPlainItem x = do
+      st <- get
+      if isPlainContext st
+         then do
+           let (st', rest) = renderPlainItems st xs
+           put $! st'
+           renderList rest
+         else renderItem xs
+  | otherwise = renderItem xs
 
-renderList (FText off s : xs) = do
+-- | Whether 'renderPlainItems' handles this item.
+isPlainItem :: FlatDoc a -> Bool
+isPlainItem FText{}         = True
+isPlainItem FBreakingSpace  = True
+isPlainItem FCarriageReturn = True
+isPlainItem FNewLine        = True
+isPlainItem FBlankLines{}   = True
+isPlainItem _               = False
+
+-- | No prefix, style or link applies, so pieces of output need no
+-- prefix and all have the base attributes.
+isPlainContext :: RenderState a -> Bool
+isPlainContext st =
+  (not (usePrefix st) || T.null (prefix st)) &&
+  null (fontStack st) &&
+  isNothing (linkTarget st)
+
+-- | Render the leading items that 'isPlainItem' accepts in a plain
+-- context, with the same results as 'renderItem', but keeping the
+-- changing parts of the state in local variables.  Returns the new state
+-- and the remaining items.
+renderPlainItems :: HasChars a
+                 => RenderState a -> [FlatDoc a] -> (RenderState a, [FlatDoc a])
+renderPlainItems st0 items0 =
+  go (column st1) (newlines st1) (runPieces st1) (runLength st1) (output st1)
+     items0
+ where
+  st1 | runLength st0 > 0 && (isJust (runLink st0) || runFont st0 /= baseFont)
+          = (flushRun st0){ runLink = Nothing, runFont = baseFont }
+      | runLength st0 == 0 = st0{ runLink = Nothing, runFont = baseFont }
+      | otherwise = st0
+  lineLen = lineLength st0
+
+  -- col: column; nls: preceding newlines; pieces, n: the current run
+  -- and its length; out: finished runs
+  go !col !nls pieces !n out items = case items of
+    FText off t : rest ->
+      push t pieces n out $ \p n' o -> go (col + off) 0 p n' o rest
+    FBreakingSpace : rest ->
+      let rest' = dropWhile isBreakingSpace rest
+          off = widthToBreak 0 rest'
+      in case lineLen of
+           Just l | col + 1 + off > l -> newlinesThen 1 nls pieces n out rest'
+           _ | col > 0 ->
+                 push " " pieces n out $ \p n' o -> go (col + 1) 0 p n' o rest'
+             | otherwise -> go col nls pieces n out rest'
+    FCarriageReturn : rest
+      | nls > 0 -> go col nls pieces n out rest
+      | otherwise -> newlinesThen 1 nls pieces n out rest
+    FNewLine : rest -> newlinesThen 1 nls pieces n out rest
+    FBlankLines num : rest
+      | nls > num -> go col nls pieces n out rest
+      | otherwise -> newlinesThen (1 + num - nls) nls pieces n out rest
+    _ -> (st1{ column = col, newlines = nls, runPieces = pieces
+             , runLength = n, output = out }, items)
+
+  newlinesThen 0 nls pieces n out rest = go 0 nls pieces n out rest
+  newlinesThen k nls pieces n out rest =
+    push "\n" pieces n out $ \p n' o -> newlinesThen (k - 1) (nls + 1) p n' o rest
+
+  -- like push1 for a piece with the base attributes
+  push t pieces n out k
+    | n < 512 = k (t : pieces) (n + 1) out
+    | otherwise =
+        let !joined = mconcat (reverse pieces)
+        in k [t] 1 (Attr Nothing baseFont joined : out)
+
+  isBreakingSpace FBreakingSpace = True
+  isBreakingSpace _ = False
+
+renderItem :: HasChars a => [FlatDoc a] -> DocState a
+renderItem [] = return ()
+
+renderItem (FText off s : xs) = do
   outp off s
   renderList xs
 
-renderList (FCookedText off s : xs) = do
+renderItem (FCookedText off s : xs) = do
   st' <- get
   let pref = if usePrefix st' then prefixA st' else mempty
       elems (Attributed x) = reverse $ toList x
@@ -573,20 +656,20 @@ renderList (FCookedText off s : xs) = do
 -- FStyleOpen and FStyleClose are balanced by construction when we create
 -- them in `flatten`, so we can just pop the stack when we encounter
 -- FStyleClose
-renderList (FStyleOpen style : xs) = do
+renderItem (FStyleOpen style : xs) = do
   st <- get
   let prevFont = peekFont st
   let nextFont = prevFont ~> style
   modify $ modifyContext $ \c -> c{cFontStack = nextFont : cFontStack c}
   renderList xs
 
-renderList (FStyleClose : xs) = do
+renderItem (FStyleClose : xs) = do
   modify $ modifyContext $ \c -> c{cFontStack = drop 1 $ cFontStack c}
   renderList xs
 
 -- Nested links are nonsensical, we only handle the outermost and
 -- silently ignore any attempts to have a link inside a link
-renderList (FLinkOpen target : xs) = do
+renderItem (FLinkOpen target : xs) = do
   st <- get
   case linkTarget st of
     Nothing -> do
@@ -599,18 +682,18 @@ renderList (FLinkOpen target : xs) = do
     isLinkClose FLinkClose = True
     isLinkClose _ = False
 
-renderList (FLinkClose : xs) = do
+renderItem (FLinkClose : xs) = do
   modify $ modifyContext $ \c -> c{cLinkTarget = Nothing}
   renderList xs
 
-renderList (FPrefixed pref d : xs) = do
+renderItem (FPrefixed pref d : xs) = do
   st <- get
   put $! setPrefix (prefix st <> pref) st
   renderList $ normalize $ N.toList d
   modify $ restorePrefix st
   renderList xs
 
-renderList (FFlush d : xs) = do
+renderItem (FFlush d : xs) = do
   st <- get
   let oldUsePrefix = usePrefix st
   put $ modifyContext (\c -> c{ cUsePrefix = False }) st
@@ -618,21 +701,21 @@ renderList (FFlush d : xs) = do
   modify $ modifyContext $ \c -> c{ cUsePrefix = oldUsePrefix }
   renderList xs
 
-renderList (FBeforeNonBlank d : xs) = do
+renderItem (FBeforeNonBlank d : xs) = do
   let next = dropWhile (not . isPrintable) xs
   case next of
     (x:_) | startsBlank x -> renderList xs
           | otherwise     -> renderList (normalize $ N.toList d) >> renderList xs
     []                    -> renderList xs
 
-renderList (FBlankLines num : xs) = do
+renderItem (FBlankLines num : xs) = do
   st <- get
   case output st of
      _ | newlines st > num -> return ()
        | otherwise -> replicateM_ (1 + num - newlines st) newline
   renderList xs
 
-renderList (FCarriageReturn : xs) = do
+renderItem (FCarriageReturn : xs) = do
   st <- get
   if newlines st > 0
      then renderList xs
@@ -640,11 +723,11 @@ renderList (FCarriageReturn : xs) = do
        newline
        renderList xs
 
-renderList (FNewLine : xs) = do
+renderItem (FNewLine : xs) = do
   newline
   renderList xs
 
-renderList (FBreakingSpace : xs) = do
+renderItem (FBreakingSpace : xs) = do
   let isBreakingSpace FBreakingSpace = True
       isBreakingSpace _ = False
   let xs' = dropWhile isBreakingSpace xs
@@ -655,14 +738,14 @@ renderList (FBreakingSpace : xs) = do
         _  -> when (column st > 0) $ outp 1 " "
   renderList xs'
 
-renderList (FAfterBreak t : xs) = do
+renderItem (FAfterBreak t : xs) = do
   st <- get
   if newlines st > 0
      then renderList (toList t <> xs)
      else renderList xs
 
 -- FBlock and FVFill are all that's left
-renderList (b : xs) = do
+renderItem (b : xs) = do
   st <- get
   let font = peekFont st
   let (bs, rest) = span isBlock xs
