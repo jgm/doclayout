@@ -355,7 +355,7 @@ newline = do
          in (pushOutput [nl, Attr Nothing baseFont pref] st')
                { column = 0
                , newlines = newlines st' + 1 }
-    else (pushOutput [nl] st')
+    else (push1 nl st')
             { column = 0
             , newlines = newlines st' + 1 }
 
@@ -365,11 +365,14 @@ outp off s = do           -- offset >= 0 (0 might be combining char)
   let pref = if usePrefix st' then prefixA st' else mempty
       !font = peekFont st'
       !target = linkTarget st'
-  put $! if column st' == 0 && not (isNull pref && font == baseFont)
+      plainFont = case fontStack st' of
+                    [] -> True
+                    f:_ -> f == baseFont
+  put $! if column st' == 0 && not (isNull pref && plainFont)
     then (pushOutput [Attr target font s, Attr Nothing baseFont pref] st')
             { column = prefixLen st' + off
             , newlines = 0 }
-    else (pushOutput [Attr target font s] st')
+    else (push1 (Attr target font s) st')
             { column = column st' + off
             , newlines = 0 }
 
@@ -385,6 +388,12 @@ pushOutput new st
       in length merged `seq` st{ output = merged ++ older, outputPending = 0 }
  where
   pending = outputPending st + length new
+
+push1 :: HasChars a => Attr a -> RenderState a -> RenderState a
+push1 x st
+  | outputPending st < 511 =
+      st{ output = x : output st, outputPending = outputPending st + 1 }
+  | otherwise = pushOutput [x] st
 
 -- | Merge adjacent pieces (in reverse order) with the same attributes.
 mergeAttrs :: HasChars a => [Attr a] -> [Attr a]
@@ -600,9 +609,8 @@ renderList (FBreakingSpace : xs) = do
   let isBreakingSpace FBreakingSpace = True
       isBreakingSpace _ = False
   let xs' = dropWhile isBreakingSpace xs
-  let next = takeWhile (not . isBreakable) xs'
   st <- get
-  let off = foldl' (\tot t -> tot + offsetOf t) 0 next
+  let off = widthToBreak 0 xs'
   case lineLength st of
         Just l | column st + 1 + off > l -> newline
         _  -> when (column st > 0) $ outp 1 " "
@@ -648,7 +656,14 @@ renderList (b : xs) = do
                   , prefixLen = oldPrefixLen }
   renderList rest
 
-isBreakable :: HasChars a => FlatDoc a -> Bool
+-- | Total width of the items before the next breakable item.
+widthToBreak :: Int -> [FlatDoc a] -> Int
+widthToBreak !tot [] = tot
+widthToBreak !tot (x:xs)
+  | isBreakable x = tot
+  | otherwise = widthToBreak (tot + offsetOf x) xs
+
+isBreakable :: FlatDoc a -> Bool
 isBreakable FBreakingSpace      = True
 isBreakable FCarriageReturn     = True
 isBreakable FNewLine            = True
@@ -718,9 +733,13 @@ literalText t
       mconcat $ intersperse NewLine $
         map (\s -> if T.null s
                       then Empty
-                      else let !len = realLength s in Text len s) $
+                      else let !len = textWidth s in Text len s) $
           T.splitOn "\n" t
-  | otherwise = let !len = realLength t in Text len t
+  | otherwise = let !len = textWidth t in Text len t
+  where
+    textWidth s
+      | T.all (\c -> c >= ' ' && c <= '~') s = T.length s
+      | otherwise = realLength s
 {-# NOINLINE literalText #-}
 
 {-# RULES "literal/Text" literal = literalText #-}
