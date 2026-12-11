@@ -329,8 +329,8 @@ data RenderState a = RenderState{
        , prefixLen       :: !Int       -- cached: realLength prefix
        , usePrefix       :: Bool
        , lineLength      :: Maybe Int  -- ^ 'Nothing' means no wrapping
-       , column          :: Int
-       , newlines        :: Int        -- ^ Number of preceding newlines
+       , column          :: !Int
+       , newlines        :: !Int       -- ^ Number of preceding newlines
        , fontStack       :: [Font]
        , linkTarget      :: Maybe Text -- ^ Current link target
        }
