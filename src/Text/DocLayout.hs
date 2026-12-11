@@ -318,8 +318,11 @@ flatten d = go d []
 type DocState a = State (RenderState a) ()
 
 data RenderState a = RenderState{
-         output          :: ![Attr a]       -- ^ In reverse order
-       , outputPending   :: !Int       -- ^ Pieces added since the last merge
+         output          :: ![Attr a]  -- ^ Finished runs, in reverse order
+       , runPieces       :: ![a]       -- ^ Current run, in reverse order
+       , runLength       :: !Int       -- ^ Number of pieces in the current run
+       , runLink         :: !Link      -- ^ Link of the current run
+       , runFont         :: !Font      -- ^ Font of the current run
        , prefix          :: Text
        , prefixA         :: a          -- cached: fromString (T.unpack prefix)
        , prefixTrimmedA  :: a          -- cached: fromString (T.unpack (T.dropWhileEnd isSpace prefix))
@@ -376,32 +379,30 @@ outp off s = do           -- offset >= 0 (0 might be combining char)
             { column = column st' + off
             , newlines = 0 }
 
--- | Add pieces, given in reverse order, to the output.  Every so often,
--- adjacent recent pieces with the same attributes are merged, so that
--- memory use doesn't grow with the number of pieces.
+-- | Add pieces, given in reverse order, to the output.
 pushOutput :: HasChars a => [Attr a] -> RenderState a -> RenderState a
-pushOutput new st
-  | pending < 512 = st{ output = new ++ output st, outputPending = pending }
-  | otherwise =
-      let (recent, older) = splitAt pending (new ++ output st)
-          merged = mergeAttrs recent
-      in length merged `seq` st{ output = merged ++ older, outputPending = 0 }
- where
-  pending = outputPending st + length new
+pushOutput new st = foldr push1 st new
 
+-- | Add a piece to the output.  Adjacent pieces with the same attributes
+-- are collected in a run, and each run of up to 512 pieces is joined into
+-- one, so that memory use doesn't grow with the number of pieces.
 push1 :: HasChars a => Attr a -> RenderState a -> RenderState a
-push1 x st
-  | outputPending st < 511 =
-      st{ output = x : output st, outputPending = outputPending st + 1 }
-  | otherwise = pushOutput [x] st
+push1 (Attr l f x) st
+  | runLength st > 0 && runLength st < 512 &&
+    l == runLink st && f == runFont st =
+      st{ runPieces = x : runPieces st, runLength = runLength st + 1 }
+  | otherwise =
+      (flushRun st){ runPieces = [x], runLength = 1, runLink = l, runFont = f }
 
--- | Merge adjacent pieces (in reverse order) with the same attributes.
-mergeAttrs :: HasChars a => [Attr a] -> [Attr a]
-mergeAttrs [] = []
-mergeAttrs (Attr l f x : rest) = go [x] rest
- where
-  go acc (Attr l' f' y : ys) | l' == l && f' == f = go (y : acc) ys
-  go acc ys = let !merged = mconcat acc in Attr l f merged : mergeAttrs ys
+-- | Move the current run to the output.
+flushRun :: HasChars a => RenderState a -> RenderState a
+flushRun st
+  | runLength st == 0 = st
+  | otherwise =
+      let !joined = mconcat (reverse (runPieces st))
+      in st{ output = Attr (runLink st) (runFont st) joined : output st
+           , runPieces = []
+           , runLength = 0 }
 
 -- | Synonym for 'renderPlain'.
 render :: HasChars a => Maybe Int -> Doc a -> a
@@ -442,11 +443,14 @@ prerender linelen doc = fromList $ renderOutput linelen doc
 -- | The rendered pieces, in order.
 renderOutput :: HasChars a => Maybe Int -> Doc a -> [Attr a]
 {-# SPECIALIZE renderOutput :: Maybe Int -> Doc Text -> [Attr Text] #-}
-renderOutput linelen doc = reverse . output $
+renderOutput linelen doc = reverse . output . flushRun $
   execState (renderDoc doc) startingState
    where startingState = RenderState{
                             output = mempty
-                          , outputPending = 0
+                          , runPieces = []
+                          , runLength = 0
+                          , runLink = Nothing
+                          , runFont = baseFont
                           , prefix = mempty
                           , prefixA = mempty
                           , prefixTrimmedA = mempty
