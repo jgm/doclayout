@@ -1,5 +1,37 @@
 # doclayout
 
+## 0.6.1
+
+  * Render plain stretches of text in a tight loop (lorenzo).
+
+  * Keep the state updated for each piece of output small (lorenzo).
+    Move the rarely changing parts of the render state (prefix, styles,
+    link target, line length) to a separate record, so that the record
+    copied for each piece of output has seven fields instead of fifteen,
+    and inline push1 so that outp builds the new state once.
+
+  * Make column and newlines strict (lorenzo).
+
+  * Join runs of pieces with the same attributes as they are added
+    (lorenzo).
+
+  * Render with less work per piece (lorenzo):
+
+    - Check the font stack before comparing fonts in outp; with no styles
+      the stack is empty.
+    - Add single pieces to the output without building and measuring a
+      list.
+    - Compute the width up to the next break without intermediate lists.
+    - In literalText, use the length of printable ASCII text as its width.
+
+  * Specialize to Text, and add a fast path to literal (lorenzo).
+
+  * Use less memory when rendering (lorenzo).
+
+  * Use tasty-bench instead of criterion for benchmark.
+
+  * Remove rendundant derive Typeable
+
 ## 0.6
 
   * Fix `nowrap` to descend into nested Doc structures.
