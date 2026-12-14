@@ -8,8 +8,7 @@ import Control.Exception (evaluate)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as T (readFile)
-import Criterion.Main
-import Criterion.Types (Config (..))
+import Test.Tasty.Bench
 #if MIN_VERSION_base(4,11,0)
 #else
 import Data.Semigroup
@@ -32,7 +31,7 @@ main = do
     udhrThj <- udhrLang "thj"
     udhrGrk <- udhrLang "grk"
     emojiTxt <- evaluate . force . T.replicate 1000 $ mconcat baseEmojis <> mconcat zwjEmojis
-    defaultMainWith defaultConfig{ timeLimit = 5.0 } $
+    defaultMain $
       [ bench "sample document 2" $
           nf (render Nothing :: Doc Text -> Text)
              (nest 3 $ cblock 20 $ vcat $ replicate 15 $
